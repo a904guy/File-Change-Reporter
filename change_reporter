@@ -1,0 +1,653 @@
+#!/usr/bin/env python3
+"""
+Change Reporter - Intelligent File System and Git Change Monitor
+
+This application monitors file system changes and Git repository modifications,
+reporting them to Slack only when changes are detected. It combines Git-based
+change detection with filesystem-level monitoring using content hashing and
+metadata tracking.
+
+Key Features:
+- Git change detection with configurable reference points (commits, branches)
+- Filesystem drift monitoring using Blake2 content hashing
+- Smart exclude patterns with wildcard support
+- Optional file uploads to Slack for changed files
+- Persistent filesystem indexing to track changes between runs
+- Thread-based Slack notifications for organized reporting
+- Silent operation when no changes are detected
+
+The tool maintains a filesystem index (.fs_index.json) that tracks file sizes,
+modification times, and content hashes. This enables detection of file changes
+even outside of Git tracking, making it useful for monitoring any directory
+structure including non-Git repositories.
+
+Usage Examples:
+    # Monitor current directory for Git changes
+    ./change_reporter --directory . --token xoxb-... --channel C1234567890
+
+    # Compare against specific Git reference with file uploads
+    ./change_reporter --directory /path/to/repo --since origin/main --git-upload
+
+    # Monitor filesystem changes with custom excludes
+    ./change_reporter --directory /data --fs-upload --exclude "*.tmp" --exclude "logs/*"
+
+Environment Variables:
+    SLACK_BOT_TOKEN: Default Slack bot token for authentication
+    SLACK_CHANNEL: Default Slack channel ID or name for notifications
+    MAX_FILE_MB: Maximum file size for uploads (default: 40)
+
+Configuration:
+    ~/.changeignore: Line-by-line exclude patterns (supports wildcards)
+    <project>/.changeignore: Project-specific exclude patterns
+"""
+
+import os
+import sys
+import argparse
+import json
+import time
+import subprocess
+import mimetypes
+from pathlib import Path, PurePosixPath
+from dataclasses import dataclass
+from typing import Dict, List, Tuple, Iterable, Optional
+from datetime import datetime
+import fnmatch
+import hashlib
+import requests
+
+SLACK_API = "https://slack.com/api"
+DEFAULT_BATCH_DELAY = 1.2
+MAX_FILE_MB = int(os.getenv("MAX_FILE_MB", "40"))
+DEFAULT_DIFF_CONTEXT = 20
+DEFAULT_INDEX_NAME = ".fs_index.json"
+DEFAULT_EXCLUDES = [
+    ".fs_index.json",
+    ".changeignore"
+]
+
+# ------------- Utilities -------------
+
+def out(msg: str) -> None:
+    print(msg, flush=True)
+
+def fmt_ts(ts: float) -> str:
+    try:
+        return datetime.fromtimestamp(ts).isoformat(sep=" ", timespec="seconds")
+    except Exception:
+        return str(ts)
+
+def run(cmd, cwd=None, check=True) -> str:
+    p = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if check and p.returncode != 0:
+        raise RuntimeError(f"Command failed: {' '.join(cmd)}\n{p.stderr.strip()}")
+    return p.stdout.strip()
+
+def git_root(repo: Path) -> Path:
+    return Path(run(["git", "rev-parse", "--show-toplevel"], cwd=repo))
+
+# wildcard aware exclude matcher
+def is_glob_pattern(s: str) -> bool:
+    return any(ch in s for ch in "*?[]")
+
+def normpath_posix(p: str) -> str:
+    return str(PurePosixPath(p.strip().strip("/")))
+
+def brace_expand(pattern: str) -> List[str]:
+    # simple single/multi brace expansion: a{b,c}d -> abd, acd. Supports multiple groups.
+    if "{" not in pattern or "}" not in pattern:
+        return [pattern]
+    results = [""]
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "{":
+            j = i + 1
+            depth = 1
+            while j < len(pattern) and depth:
+                if pattern[j] == "{":
+                    depth += 1
+                elif pattern[j] == "}":
+                    depth -= 1
+                j += 1
+            if depth != 0:
+                # unmatched brace; treat literally
+                for k in range(len(results)):
+                    results[k] += pattern[i]
+                i += 1
+                continue
+            group = pattern[i + 1:j - 1]
+            options = group.split(",")
+            new_results = []
+            for base in results:
+                for opt in options:
+                    new_results.append(base + opt)
+            results = new_results
+            i = j
+        else:
+            for k in range(len(results)):
+                results[k] += c
+            i += 1
+    return results
+
+def match_exclude(rel_str: str, excludes: List[str], want_reason: bool = False):
+    rel = normpath_posix(rel_str)
+    rel_parts = set(PurePosixPath(rel).parts)
+    for raw in excludes:
+        if not raw:
+            continue
+        for pat0 in brace_expand(raw):
+            pat = normpath_posix(pat0)
+            if is_glob_pattern(pat):
+                if fnmatch.fnmatchcase(rel, pat):
+                    return (True, f"glob:{pat}") if want_reason else True
+                continue
+            # non-glob: support segment, exact, and subtree matches
+            if pat in rel_parts:
+                return (True, f"segment:{pat}") if want_reason else True
+            if rel == pat or rel.startswith(pat + "/"):
+                return (True, f"prefix:{pat}") if want_reason else True
+    return (False, "") if want_reason else False
+
+def filter_out_excluded(paths: List[str], excludes: List[str]) -> List[str]:
+    return [p for p in paths if not match_exclude(p, excludes)]
+
+def list_changed_files(repo: Path, since: Optional[str], include_untracked: bool, excludes: List[str]) -> List[str]:
+    if since:
+        outp = run(["git", "diff", "--name-only", since], cwd=repo)
+        staged = run(["git", "diff", "--name-only", "--cached", since], cwd=repo)
+        files = [*filter(None, outp.splitlines()), *filter(None, staged.splitlines())]
+    else:
+        files = []
+        modified = run(["git", "ls-files", "-m"], cwd=repo)
+        files += [f for f in modified.splitlines() if f.strip()]
+        if include_untracked:
+            untracked = run(["git", "ls-files", "-o", "--exclude-standard"], cwd=repo)
+            files += [f for f in untracked.splitlines() if f.strip()]
+    # dedup preserve order
+    seen = set()
+    dedup = []
+    for f in files:
+        if f not in seen:
+            seen.add(f)
+            dedup.append(f)
+    dedup = filter_out_excluded(dedup, excludes)
+    return [f for f in dedup if (repo / f).exists()]
+
+def get_diff_summary(repo: Path, since: Optional[str], context: int) -> str:
+    if since:
+        diff = run(["git", "diff", f"-U{context}", since], cwd=repo, check=False)
+        staged = run(["git", "diff", "--cached", f"-U{context}", since], cwd=repo, check=False)
+        combined = []
+        if diff.strip():
+            combined.append(f"## Working tree vs {since}\n{diff}")
+        if staged.strip():
+            combined.append(f"## Staged vs {since}\n{staged}")
+        return "\n".join(combined).strip()
+    else:
+        unstaged = run(["git", "diff", f"-U{context}"], cwd=repo, check=False)
+        staged = run(["git", "diff", "--cached", f"-U{context}"], cwd=repo, check=False)
+        combined = []
+        if staged.strip():
+            combined.append(f"## Staged changes\n{staged}")
+        if unstaged.strip():
+            combined.append(f"## Unstaged changes\n{unstaged}")
+        return "\n".join(combined).strip()
+
+def slack_post_message(token: str, channel: str, text: str, thread_ts: Optional[str] = None) -> dict:
+    try:
+        r = requests.post(
+            f"{SLACK_API}/chat.postMessage",
+            headers={"Authorization": f"Bearer {token}"},
+            data={"channel": channel, "text": text, **({"thread_ts": thread_ts} if thread_ts else {})},
+            timeout=30,
+        )
+        j = r.json()
+        if not j.get("ok"):
+            if j.get("error") == "ratelimited":
+                out(f"WARNING: Slack rate limited - skipping message: {text[:100]}...")
+                return {"ok": False, "error": "ratelimited", "skipped": True}
+            else:
+                raise RuntimeError(f"Slack chat.postMessage failed: {j}")
+        return j
+    except requests.RequestException as e:
+        out(f"WARNING: Slack request failed - skipping message: {e}")
+        return {"ok": False, "error": "request_failed", "skipped": True}
+
+def slack_upload_file(token: str, channel: str, filepath: Path, title=None, initial_comment=None, thread_ts: Optional[str]=None) -> dict:
+    if not filepath.is_file():
+        return {"skipped": True, "reason": "not a file", "path": str(filepath)}
+    size_mb = filepath.stat().st_size / (1024 * 1024)
+    if size_mb > MAX_FILE_MB:
+        return {"skipped": True, "reason": f"file too large: {size_mb:.1f} MB > {MAX_FILE_MB} MB", "path": str(filepath)}
+    try:
+        mime, _ = mimetypes.guess_type(filepath.name)
+        files = {"file": (filepath.name, filepath.read_bytes(), mime or "application/octet-stream")}
+        data = {"channels": channel, "filename": filepath.name, "title": title or filepath.name}
+        if initial_comment:
+            data["initial_comment"] = initial_comment
+        if thread_ts:
+            data["thread_ts"] = thread_ts
+        r = requests.post(f"{SLACK_API}/files.upload",
+                          headers={"Authorization": f"Bearer {token}"},
+                          data=data, files=files, timeout=120)
+        j = r.json()
+        if not j.get("ok"):
+            if j.get("error") == "ratelimited":
+                return {"skipped": True, "reason": "rate limited", "path": str(filepath)}
+            return {"skipped": True, "reason": f"upload error: {j}", "path": str(filepath)}
+        return {"skipped": False, "result": j, "path": str(filepath)}
+    except requests.RequestException as e:
+        return {"skipped": True, "reason": f"request failed: {e}", "path": str(filepath)}
+
+# ------------- Filesystem Index -------------
+
+@dataclass
+class FileRec:
+    size: int
+    mtime: float
+    hash: str
+
+def blake2_file(path: Path, bufsize: int = 1024 * 1024) -> str:
+    h = hashlib.blake2b(digest_size=32)
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(bufsize)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+def should_skip(path: Path, repo_root: Path, excludes: List[str]) -> bool:
+    rel = str(path.relative_to(repo_root).as_posix())
+    return match_exclude(rel, excludes)
+
+def iter_files(repo_root: Path, excludes: List[str], include_globs: List[str]) -> Iterable[Path]:
+    if include_globs:
+        yielded = set()
+        for pattern in include_globs:
+            for p in repo_root.rglob(pattern):
+                if p.is_file() and not should_skip(p, repo_root, excludes):
+                    if p not in yielded:
+                        yielded.add(p)
+                        yield p
+    else:
+        for p in repo_root.rglob("*"):
+            if p.is_file() and not should_skip(p, repo_root, excludes):
+                yield p
+
+def build_fs_index(repo_root: Path, excludes: List[str], include_globs: List[str], hash_algo=blake2_file) -> Dict[str, FileRec]:
+    idx: Dict[str, FileRec] = {}
+    for p in iter_files(repo_root, excludes, include_globs):
+        try:
+            stat = p.stat()
+            idx[str(p.relative_to(repo_root).as_posix())] = FileRec(
+                size=stat.st_size,
+                mtime=stat.st_mtime,
+                hash=hash_algo(p),
+            )
+        except Exception:
+            continue
+    return idx
+
+def save_index(path: Path, index: Dict[str, FileRec]) -> None:
+    serial = {k: {"size": v.size, "mtime": v.mtime, "hash": v.hash} for k, v in index.items()}
+    obj = {"version": 1, "created_at": time.time(), "files": serial}
+    path.write_text(json.dumps(obj, indent=2))
+
+def load_index(path: Path) -> Optional[Dict[str, FileRec]]:
+    if not path.exists():
+        return None
+    obj = json.loads(path.read_text())
+    files = obj.get("files", {})
+    return {k: FileRec(**v) for k, v in files.items()}
+
+def filter_index(idx: Dict[str, FileRec], excludes: List[str]) -> Dict[str, FileRec]:
+    return {k: v for k, v in idx.items() if not match_exclude(k, excludes)}
+
+@dataclass
+class FsDrift:
+    added: List[str]
+    removed: List[str]
+    modified: List[Tuple[str, Dict[str, str]]]
+    renamed: List[Tuple[str, str]]
+
+def compare_indices(old: Dict[str, FileRec], new: Dict[str, FileRec]) -> FsDrift:
+    old_keys = set(old.keys())
+    new_keys = set(new.keys())
+
+    added = sorted(list(new_keys - old_keys))
+    removed = sorted(list(old_keys - new_keys))
+
+    modified = []
+    for k in sorted(old_keys & new_keys):
+        o = old[k]; n = new[k]
+        if o.size != n.size or o.hash != n.hash:
+            modified.append((k, {
+                "old_size": str(o.size), "new_size": str(n.size),
+                "old_hash": o.hash, "new_hash": n.hash,
+                "old_mtime": fmt_ts(o.mtime), "new_mtime": fmt_ts(n.mtime),
+            }))
+
+    hash_to_old = {}
+    for k, rec in old.items():
+        hash_to_old.setdefault(rec.hash, []).append(k)
+    renamed = []
+    for k, rec in new.items():
+        if k in old:
+            continue
+        if rec.hash in hash_to_old and hash_to_old[rec.hash]:
+            src = hash_to_old[rec.hash].pop(0)
+            if src not in new and src in removed:
+                renamed.append((src, k))
+    return FsDrift(added=added, removed=removed, modified=modified, renamed=renamed)
+
+# ------------- Ignore files -------------
+
+def load_ignore_file(p: Path) -> List[str]:
+    pats: List[str] = []
+    if p.exists():
+        for raw in p.read_text().splitlines():
+            s = raw.strip()
+            if not s or s.startswith("#"):
+                continue
+            # expand {a,b} at load-time
+            for expanded in brace_expand(s):
+                pats.append(expanded)
+    return pats
+
+def load_all_excludes(project_dir: Path, repo_root: Path, cli_excludes: Optional[List[str]]) -> List[str]:
+    out_pats: List[str] = list(DEFAULT_EXCLUDES)
+    out_pats.extend(load_ignore_file(Path("~/.changeignore").expanduser()))
+    out_pats.extend(load_ignore_file(project_dir / ".changeignore"))
+    if repo_root != project_dir:
+        out_pats.extend(load_ignore_file(repo_root / ".changeignore"))
+    if cli_excludes:
+        out_pats.extend(cli_excludes)
+    # normalize and dedup
+    normed = [normpath_posix(x) for x in out_pats if x and x.strip()]
+    seen = set(); uniq: List[str] = []
+    for p in normed:
+        if p not in seen:
+            seen.add(p); uniq.append(p)
+    return uniq
+
+# ------------- Main -------------
+
+def main():
+    ap = argparse.ArgumentParser(description="Report git changes and filesystem drift to Slack (silent if no changes)")
+    ap.add_argument("--directory", default=".", help="Path to directory root or subdir")
+    ap.add_argument("--since", default=None, help="Git ref to diff against, e.g., origin/main or HEAD~1")
+    ap.add_argument("--no-untracked", action="store_true", help="Exclude untracked files from git check")
+    ap.add_argument("--no-summary", action="store_true", help="Do not post git diff summary")
+    ap.add_argument("--batch-delay", type=float, default=DEFAULT_BATCH_DELAY, help="Delay between Slack uploads")
+    ap.add_argument("--max", type=int, default=0, help="Max number of files to upload, 0 for unlimited")
+    ap.add_argument("--token", default=os.getenv("SLACK_BOT_TOKEN", ""), help="Slack bot token xoxb-...")
+    ap.add_argument("--channel", default=os.getenv("SLACK_CHANNEL", ""), help="Slack channel ID or name")
+    ap.add_argument("--index-file", default=None, help=f"Filesystem index file path. Defaults to <repo>/{DEFAULT_INDEX_NAME}")
+    ap.add_argument("--exclude", action="append", default=None, help="Exclude pattern. Can be passed multiple times. Supports wildcards and {a,b}.")
+    ap.add_argument("--include-glob", action="append", default=None, help="Optional glob patterns to include. If set, only these are indexed")
+    ap.add_argument("--fs-upload", action="store_true", help="Upload added or modified files detected by filesystem drift")
+    ap.add_argument("--git-upload", action="store_true", help="Upload files detected by git logic")
+    ap.add_argument("--debug-excludes", action="store_true", help="Print final exclude patterns and why specific paths were included/excluded")
+    args = ap.parse_args()
+
+    def ensure_slack_env():
+        if not args.token or not args.channel:
+            out("Missing SLACK_BOT_TOKEN or SLACK_CHANNEL.")
+            sys.exit(2)
+
+    project_dir = Path(args.directory).resolve()
+    try:
+        repo_root = git_root(project_dir)
+    except Exception:
+        repo_root = project_dir
+
+    excludes = load_all_excludes(project_dir, repo_root, args.exclude)
+
+    index_path = Path(args.index_file) if args.index_file else (repo_root / DEFAULT_INDEX_NAME)
+    include_globs = args.include_glob or []
+
+    if args.debug_excludes:
+        out("Exclude patterns (final):")
+        for p in excludes:
+            out(f"  - {p}")
+
+    # Build current filesystem index
+    new_idx_raw = build_fs_index(repo_root, excludes=excludes, include_globs=include_globs)
+    new_idx = filter_index(new_idx_raw, excludes)
+
+    old_idx_raw = load_index(index_path)
+    if old_idx_raw is None:
+        save_index(index_path, new_idx)
+        ensure_slack_env()
+        pdisp = index_path
+        try:
+            pdisp = index_path.relative_to(repo_root)
+        except Exception:
+            pass
+        msg = f"Created filesystem index at `{pdisp}` with {len(new_idx)} files."
+        out(msg)
+        slack_post_message(args.token, args.channel, f"🧭 {msg}")
+        return
+
+    old_idx = filter_index(old_idx_raw, excludes)
+
+    need_alert = False
+    messages: List[str] = []
+    detail_blocks: List[List[str]] = []
+    uploads_queue: List[Tuple[str, Path, str]] = []
+
+    # ---------- GIT LAYER ----------
+    if (repo_root / ".git").exists():
+        try:
+            git_files = list_changed_files(repo_root, args.since, include_untracked=not args.no_untracked, excludes=excludes)
+        except Exception as e:
+            ensure_slack_env()
+            err = f"Git scan failed: {e}"
+            out(f"ERROR: {err}")
+            slack_post_message(args.token, args.channel, f"⚠️ {err}")
+            sys.exit(1)
+
+        if git_files:
+            need_alert = True
+            header = f"Repo `{repo_root.name}`: git detected {len(git_files)} changed file(s)" + (f" vs `{args.since}`" if args.since else "")
+            messages.append(header)
+
+            lines = []
+            for rel in git_files:
+                full = repo_root / rel
+                try:
+                    st = full.stat()
+                    lines.append(f"• {rel} size {st.st_size} mtime {fmt_ts(st.st_mtime)}")
+                    if args.git_upload and full.is_file():
+                        uploads_queue.append((rel, full, "git"))
+                except FileNotFoundError:
+                    lines.append(f"• {rel} missing on disk")
+            for i in range(0, len(lines), 30):
+                detail_blocks.append(lines[i:i+30])
+
+            if not args.no_summary:
+                summary = get_diff_summary(repo_root, args.since, DEFAULT_DIFF_CONTEXT)
+                if summary:
+                    detail_blocks.append([f"Git diff summary:\n{summary[:28000]}"])
+
+    # ---------- FILESYSTEM LAYER ----------
+    drift = compare_indices(old_idx, new_idx)
+    if drift.added or drift.removed or drift.modified or drift.renamed:
+        need_alert = True
+        messages.append(f"Filesystem drift in `{repo_root.name}` detected.")
+
+        if args.debug_excludes:
+            # explain why any added file under known noisy trees wasn't excluded
+            samples = drift.added[:50]  # limit noise
+            for rel in samples:
+                matched, reason = match_exclude(rel, excludes, want_reason=True)
+                if matched:
+                    out(f"[debug] excluded by {reason}: {rel}")
+                else:
+                    out(f"[debug] NOT excluded: {rel}")
+
+        if drift.added:
+            lines = []
+            for p in drift.added:
+                rec = new_idx.get(p)
+                if rec:
+                    lines.append(f"+ {p} size {rec.size} mtime {fmt_ts(rec.mtime)}")
+                    if args.fs_upload:
+                        fp = repo_root / p
+                        if fp.exists() and fp.is_file():
+                            uploads_queue.append((p, fp, "fs"))
+            for i in range(0, len(lines), 30):
+                detail_blocks.append(lines[i:i+30])
+
+        if drift.removed:
+            lines = []
+            for p in drift.removed:
+                rec = old_idx.get(p)
+                if rec:
+                    lines.append(f"- {p} last_seen_size {rec.size} last_seen_mtime {fmt_ts(rec.mtime)}")
+            for i in range(0, len(lines), 30):
+                detail_blocks.append(lines[i:i+30])
+
+        if drift.renamed:
+            lines = []
+            for a, b in drift.renamed:
+                old = old_idx.get(a)
+                new = new_idx.get(b)
+                o_m = fmt_ts(old.mtime) if old else "n/a"
+                n_m = fmt_ts(new.mtime) if new else "n/a"
+                lines.append(f"~ {a} -> {b} mtime {o_m} -> {n_m}")
+            for i in range(0, len(lines), 20):
+                detail_blocks.append(lines[i:i+20])
+
+        if drift.modified:
+            lines = []
+            for path, meta in drift.modified:
+                newr = new_idx.get(path)
+                if newr:
+                    lines.append(
+                        f"* {path} size {meta['old_size']} -> {meta['new_size']} "
+                        f"hash {meta['old_hash']} -> {meta['new_hash']} "
+                        f"mtime {meta['old_mtime']} -> {fmt_ts(newr.mtime)}"
+                    )
+                    if args.fs_upload:
+                        fp = repo_root / path
+                        if fp.exists() and fp.is_file():
+                            uploads_queue.append((path, fp, "fs"))
+            for i in range(0, len(lines), 25):
+                detail_blocks.append(lines[i:i+25])
+
+    # Silent if nothing to alert
+    if not need_alert and not uploads_queue:
+        try:
+            save_index(index_path, new_idx)
+        except Exception as e:
+            out(f"Failed to save index: {e}")
+        return
+
+    ensure_slack_env()
+
+    # Print to STDOUT
+    out_header = f"CHANGE REPORT for `{repo_root.name}` " + ("[git]" if (repo_root / ".git").exists() else "[no git]")
+    out(out_header)
+    for m in messages:
+        out(m)
+    for block in detail_blocks:
+        out("\n".join(block))
+
+    # Post to Slack
+    slack_ratelimited = False
+    slack_header = f"📣 Change report for `{repo_root.name}` " + ("[git]" if (repo_root / ".git").exists() else " [no git]")
+    resp = slack_post_message(args.token, args.channel, slack_header)
+    thread_ts = resp.get("ts") if resp.get("ok") else None
+    
+    if resp.get("skipped"):
+        slack_ratelimited = True
+        out("Slack rate limited - stopping further Slack posts")
+    else:
+        for m in messages:
+            if slack_ratelimited:
+                break
+            resp = slack_post_message(args.token, args.channel, m, thread_ts=thread_ts)
+            if resp.get("skipped"):
+                slack_ratelimited = True
+                out("Slack rate limited - stopping further Slack posts")
+                break
+        
+        if not slack_ratelimited:
+            for block in detail_blocks:
+                if slack_ratelimited:
+                    break
+                resp = slack_post_message(args.token, args.channel, "\n".join(block), thread_ts=thread_ts)
+                if resp.get("skipped"):
+                    slack_ratelimited = True
+                    out("Slack rate limited - stopping further Slack posts")
+                    break
+
+    # Upload files
+    sent = 0
+    for rel, full, tag in uploads_queue:
+        if slack_ratelimited:
+            out(f"Skipping upload {rel} [{tag}] - Slack rate limited")
+            continue
+            
+        res = slack_upload_file(args.token, args.channel, full,
+                                title=f"{repo_root.name}: {rel}",
+                                initial_comment=f"`{rel}` [{tag}]",
+                                thread_ts=thread_ts)
+        if res.get("skipped"):
+            try:
+                st = full.stat()
+                h = blake2_file(full)
+                msg = (
+                    f"Upload skipped {rel} [{tag}]\n"
+                    f"- Reason: {res.get('reason')}\n"
+                    f"- Size: {st.st_size} bytes\n"
+                    f"- Hash: {h}\n"
+                    f"- Mtime: {fmt_ts(st.st_mtime)}"
+                )
+            except Exception as ex:
+                msg = f"Upload skipped {rel} [{tag}]. Reason: {res.get('reason')} (stat/hash error: {ex})"
+            out(msg)
+            
+            # Check if this skip was due to rate limiting
+            if res.get("reason") == "rate limited":
+                slack_ratelimited = True
+                out("Slack rate limited during upload - stopping further uploads and posts")
+            elif not slack_ratelimited:
+                resp = slack_post_message(args.token, args.channel, f"⚠️ {msg}", thread_ts=thread_ts)
+                if resp.get("skipped"):
+                    slack_ratelimited = True
+                    out("Slack rate limited - stopping further Slack posts")
+        else:
+            sent += 1
+            out(f"Uploaded {rel} [{tag}]")
+        time.sleep(max(0.0, DEFAULT_BATCH_DELAY))
+        if args.max and sent >= args.max:
+            out(f"Uploads capped at --max={args.max}.")
+            if not slack_ratelimited:
+                resp = slack_post_message(args.token, args.channel, f"⏭️ Uploads capped at --max={args.max}.", thread_ts=thread_ts)
+                if resp.get("skipped"):
+                    slack_ratelimited = True
+            break
+
+    try:
+        save_index(index_path, new_idx)
+        pdisp = index_path
+        try:
+            pdisp = index_path.relative_to(repo_root)
+        except Exception:
+            pass
+        msg = f"Index updated `{pdisp}` with {len(new_idx)} files."
+        out(msg)
+        if not slack_ratelimited:
+            slack_post_message(args.token, args.channel, f"💾 {msg}", thread_ts=thread_ts)
+    except Exception as e:
+        err = f"Failed to save index: {e}"
+        out(err)
+        if not slack_ratelimited:
+            slack_post_message(args.token, args.channel, f"⚠️ {err}", thread_ts=thread_ts)
+
+if __name__ == "__main__":
+    main()
